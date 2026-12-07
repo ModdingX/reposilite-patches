@@ -21,7 +21,10 @@ if [[ "$#" -eq 1 && "${1}" == 'generate' ]]; then
   if ! find '../patches/' -type 'f' -name '*.patch' -delete; then
     die 'Failed to clean up patch directory.'
   fi
-  if git format-patch --zero-commit --full-index --no-signature --no-numbered --no-stat -o '../patches/' 'origin/upstream'; then
+  if ! UPSTREAM_HEAD="$(git -C '../upstream/' rev-parse HEAD)"; then
+    die 'Could not detect upstream HEAD.'
+  fi
+  if git format-patch --zero-commit --full-index --no-signature --no-numbered --no-stat -o '../patches/' "${UPSTREAM_HEAD}"; then
     echo 'Successfully generated patches.'
   else
     die 'Failed to generate patches. See output above for an error description.'
@@ -40,7 +43,7 @@ elif [[ "$#" -eq 1 && "${1}" == 'apply' ]]; then
   if ! UPSTREAM_HEAD="$(git -C '../upstream/' rev-parse HEAD)"; then
     die 'Could not detect upstream HEAD.'
   fi
-  git fetch origin && git reset --hard "${UPSTREAM_HEAD}"
+  git fetch origin "${UPSTREAM_HEAD}" && git reset --hard "${UPSTREAM_HEAD}"
   IFS=$'\n' read -rd "" -a PATCHES <<< "$(find '../patches/' -type 'f' -name '*.patch' | sort)" || [[ "$?" -le 128 ]]
   echo "Applying ${#PATCHES[@]} patches on top of $(git rev-parse --short HEAD) ($(git log -1 --format=%s))..."
   if git am --3way --whitespace=fix -- "${PATCHES[@]}"; then

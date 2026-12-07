@@ -5,17 +5,18 @@ Subject: [PATCH] Implement LDAP-only authentication and permission sync.
 
 
 diff --git a/reposilite-backend/src/main/kotlin/com/reposilite/auth/BasicAuthenticator.kt b/reposilite-backend/src/main/kotlin/com/reposilite/auth/BasicAuthenticator.kt
-index 0bbd1ce72e474368c77a3398f5e98964aeaf3686..9b2d6d5e77e7d82b0312ab4b1bb3bebf3a133819 100644
+index 10edd74fc22c8cc3309b15adfc4c3bcc637c3c18..bf2d4b2bbab79cbd888b680468c52b35dd4db8e6 100644
 --- a/reposilite-backend/src/main/kotlin/com/reposilite/auth/BasicAuthenticator.kt
 +++ b/reposilite-backend/src/main/kotlin/com/reposilite/auth/BasicAuthenticator.kt
-@@ -17,14 +17,19 @@
+@@ -17,6 +17,7 @@
  package com.reposilite.auth
  
  import com.reposilite.auth.api.Credentials
 +import com.reposilite.auth.application.BasicSettings
  import com.reposilite.shared.ErrorResponse
+ import com.reposilite.shared.unauthorized
  import com.reposilite.shared.unauthorizedError
- import com.reposilite.token.AccessTokenFacade
+@@ -24,8 +25,12 @@ import com.reposilite.token.AccessTokenFacade
  import com.reposilite.token.api.AccessTokenDto
  import panda.std.Result
  import panda.std.asSuccess
@@ -28,8 +29,8 @@ index 0bbd1ce72e474368c77a3398f5e98964aeaf3686..9b2d6d5e77e7d82b0312ab4b1bb3bebf
 +) : Authenticator {
  
      override fun authenticate(credentials: Credentials): Result<AccessTokenDto, ErrorResponse> =
-         accessTokenFacade.getAccessToken(credentials.name)
-@@ -33,7 +38,7 @@ internal class BasicAuthenticator(private val accessTokenFacade: AccessTokenFaca
+         Secret.create(credentials.secret)
+@@ -39,7 +44,7 @@ internal class BasicAuthenticator(private val accessTokenFacade: AccessTokenFaca
              ?: unauthorizedError("Invalid authorization credentials")
  
      override fun enabled(): Boolean =
@@ -39,11 +40,11 @@ index 0bbd1ce72e474368c77a3398f5e98964aeaf3686..9b2d6d5e77e7d82b0312ab4b1bb3bebf
      override fun priority(): Double =
          0.0
 diff --git a/reposilite-backend/src/main/kotlin/com/reposilite/auth/LdapAuthenticator.kt b/reposilite-backend/src/main/kotlin/com/reposilite/auth/LdapAuthenticator.kt
-index 13340c0a355e12d8c7ead2885b6978aaf52c2970..62fede005e436e14b8e1f84eacbf871ec49723c9 100644
+index 8ba93fae10634fe906fe78dc15af28cf660dd13a..f4881f5c01f77e51f01093c261958cabf6ad8d3f 100644
 --- a/reposilite-backend/src/main/kotlin/com/reposilite/auth/LdapAuthenticator.kt
 +++ b/reposilite-backend/src/main/kotlin/com/reposilite/auth/LdapAuthenticator.kt
-@@ -29,6 +29,9 @@ import com.reposilite.shared.notFoundError
- import com.reposilite.shared.unauthorized
+@@ -30,6 +30,9 @@ import com.reposilite.shared.unauthorized
+ import com.reposilite.shared.unauthorizedError
  import com.reposilite.status.FailureFacade
  import com.reposilite.token.AccessTokenFacade
 +import com.reposilite.token.AccessTokenPermission
@@ -52,16 +53,35 @@ index 13340c0a355e12d8c7ead2885b6978aaf52c2970..62fede005e436e14b8e1f84eacbf871e
  import com.reposilite.token.api.AccessTokenDto
  import com.reposilite.token.api.CreateAccessTokenRequest
  import java.util.Hashtable
-@@ -76,7 +79,7 @@ internal class LdapAuthenticator(
+@@ -72,21 +75,22 @@ internal class LdapAuthenticator(
+ 
+     override fun authenticate(credentials: Credentials): Result<AccessTokenDto, ErrorResponse> =
+         lookupUser(credentials.name)
+-            .filter({ (userDomain, _) ->
+-                disableUserPasswordAuthentication || Secret.create(credentials.secret)
++            .filter({ (userDomain, _, _) ->
++                /*disableUserPasswordAuthentication ||*/ Secret.create(credentials.secret)
+                     .map { createUserContext(userDomain, it).isOk }
+                     .orElseGet { false }
+             }) { unauthorized("Unauthorized LDAP access") }
+-            .flatMap { (_, username) -> getOrCreateAccessToken(username, credentials.secret) }
++            .flatMap { (_, username, extra) -> getOrCreateAccessToken(username, credentials.secret).map { Pair(it, extra) } }
++            .flatMap { (token, extra) -> syncPermissions(token, extra).map { token } }
+ 
+-    private fun lookupUser(name: String): Result<Pair<String, String>, ErrorResponse> =
++    private fun lookupUser(name: String): Result<Triple<String, String, LdapExtraData>, ErrorResponse> =
+         with(ldapSettings.get()) {
+             createSearchContext()
+                 .flatMap {
                      it.search(
                          ldapFilterQuery = "(&(objectClass=$typeAttribute)($userAttribute={0})$userFilter)", // find user entry with search user,
-                         ldapFilterQueryArguments = arrayOf(credentials.name),
+                         ldapFilterQueryArguments = arrayOf(name),
 -                        requestedAttributes = arrayOf(userAttribute)
 +                        requestedAttributes = listOf(userAttribute, memberAttribute, readRouteAttribute, writeRouteAttribute).filter(String::isNotEmpty).toTypedArray()
                      )
                  }
                  .filter { users ->
-@@ -88,31 +91,69 @@ internal class LdapAuthenticator(
+@@ -98,19 +102,23 @@ internal class LdapAuthenticator(
                  }
                  .map { users ->
                      users.first().let {
@@ -86,28 +106,23 @@ index 13340c0a355e12d8c7ead2885b6978aaf52c2970..62fede005e436e14b8e1f84eacbf871e
                      }
                  }
 -                .map { (userDomain, username) -> userDomain to username.first() }
--                .filter({ (userDomain, _) -> disableUserPasswordAuthentication || createDirContext(user = userDomain, password = credentials.secret).isOk }) { unauthorized("Unauthorized LDAP access") }
--                .map { (_, username) ->
--                    accessTokenFacade.getAccessToken(username)
 +                .map { (userDomain, username, extra) -> Triple(userDomain, username.first(), extra) }
-+                .filter({ (userDomain, _, _) -> /*disableUserPasswordAuthentication ||*/ createDirContext(user = userDomain, password = credentials.secret).isOk }) { unauthorized("Unauthorized LDAP access") }
-+                .map { (_, username, extra) ->
-+                    val token = accessTokenFacade.getAccessToken(username)
-                         ?: accessTokenFacade.createAccessToken(
-                             CreateAccessTokenRequest(
-                                 type = ldapSettings.map { it.userType },
-                                 name = username,
--                                secret = credentials.secret
-+                                secret = null // Generate a random token that can't be used because we disabled basic auth
-                             )
-                         ).accessToken
-+                    Pair(token, extra)
-                 }
--                .filter({ !it.isExpired() }) { unauthorized("Invalid authorization credentials") }
-+                .filter({ !it.first.isExpired() }) { unauthorized("Invalid authorization credentials") }
-+                .flatMap { (token, extra) -> syncPermissions(token, extra).map { token } }
-+        }
-+
+         }
+ 
+     private fun getOrCreateAccessToken(name: String, secret: String): Result<AccessTokenDto, ErrorResponse> {
+@@ -119,7 +127,7 @@ internal class LdapAuthenticator(
+                 CreateAccessTokenRequest(
+                     type = ldapSettings.map { it.userType },
+                     name = name,
+-                    secret = secret
++                    secret = null // Generate a random token that can't be used because we disabled basic auth
+                 )
+             ).accessToken
+ 
+@@ -129,6 +137,38 @@ internal class LdapAuthenticator(
+         }
+     }
+ 
 +    private fun syncPermissions(accessToken: AccessTokenDto, extra: LdapExtraData): Result<Void, ErrorResponse> =
 +        with(ldapSettings.get()) {
 +            if (managerGroup.isNotEmpty() && extra.groups.contains(managerGroup)) {
@@ -138,10 +153,12 @@ index 13340c0a355e12d8c7ead2885b6978aaf52c2970..62fede005e436e14b8e1f84eacbf871e
 +            for (route in routesToDelete) accessTokenFacade.deleteRoute(accessToken.identifier, route)
 +            for (route in routesToAdd) accessTokenFacade.addRoute(accessToken.identifier, route)
 +            Result.ok(null)
-         }
++        }
++
+     private fun createUserContext(user: String, secret: Secret): Result<out DirContext, ErrorResponse> =
+         createDirContext(user = user, password = secret.value)
  
-     private fun createDirContext(user: String, password: String): Result<out DirContext, ErrorResponse> =
-@@ -209,8 +250,7 @@ internal class LdapAuthenticator(
+@@ -226,8 +266,7 @@ internal class LdapAuthenticator(
  
      private fun SearchResult.attributesMap(requestedAttributes: Array<out String>): AttributesMap =
          requestedAttributes.associate { attribute ->
@@ -151,7 +168,7 @@ index 13340c0a355e12d8c7ead2885b6978aaf52c2970..62fede005e436e14b8e1f84eacbf871e
                  .asSequence()
                  .map { it.toString() }
                  .toList()
-@@ -226,4 +266,5 @@ internal class LdapAuthenticator(
+@@ -243,4 +282,5 @@ internal class LdapAuthenticator(
      override fun realm(): String =
          "LDAP"
  
