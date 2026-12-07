@@ -239,6 +239,58 @@ index e67aa52b2622afe3afb4e72c76aab5a51fdeef6b..ff6e724c57275eb29d1b4f91a039d642
 +    @get:Doc(title = "Write Routes", description = "Routes to grant write access.")
 +    val write: List<String> = listOf()
  ) : SharedSettings
+diff --git a/reposilite-backend/src/test/kotlin/com/reposilite/auth/BasicAuthenticatorTest.kt b/reposilite-backend/src/test/kotlin/com/reposilite/auth/BasicAuthenticatorTest.kt
+index 7ff7c6b6331d1353356d1a2fae2335b6b10bd602..445424e26bad75d81308f5e899dc18cc767d934f 100644
+--- a/reposilite-backend/src/test/kotlin/com/reposilite/auth/BasicAuthenticatorTest.kt
++++ b/reposilite-backend/src/test/kotlin/com/reposilite/auth/BasicAuthenticatorTest.kt
+@@ -17,6 +17,7 @@
+ package com.reposilite.auth
+ 
+ import com.reposilite.auth.api.Credentials
++import com.reposilite.auth.application.BasicSettings
+ import com.reposilite.token.specification.AccessTokenSpecification
+ import org.assertj.core.api.Assertions.assertThat
+ import org.junit.jupiter.api.Test
+@@ -24,9 +25,12 @@ import org.junit.jupiter.params.ParameterizedTest
+ import org.junit.jupiter.params.provider.ValueSource
+ import panda.std.ResultAssertions.assertError
+ import panda.std.ResultAssertions.assertOk
++import panda.std.reactive.Reference
+ 
+ internal class BasicAuthenticatorTest : AccessTokenSpecification() {
+ 
++    private val basicSettings: Reference<BasicSettings> = Reference.reference(BasicSettings(true))
++
+     @Test
+     fun `should reject stored whitespace-only token secrets`() {
+         // given: a token has a whitespace-only secret
+@@ -35,7 +39,7 @@ internal class BasicAuthenticatorTest : AccessTokenSpecification() {
+         assertThat(accessTokenFacade.secretMatches(token.identifier, secret)).isTrue()
+ 
+         // when: authentication is requested with that secret
+-        val authenticationResult = BasicAuthenticator(accessTokenFacade).authenticate(
++        val authenticationResult = BasicAuthenticator(accessTokenFacade, basicSettings).authenticate(
+             Credentials(
+                 ip = "host",
+                 name = "Alice Cullen",
+@@ -56,7 +60,7 @@ internal class BasicAuthenticatorTest : AccessTokenSpecification() {
+         assertThat(accessTokenFacade.secretMatches(token.identifier, password)).isTrue()
+ 
+         // when: authentication is requested with the equivalent password
+-        val authenticationResult = BasicAuthenticator(accessTokenFacade).authenticate(
++        val authenticationResult = BasicAuthenticator(accessTokenFacade, basicSettings).authenticate(
+             Credentials(
+                 ip = "host",
+                 name = "Alice Cullen",
+@@ -75,7 +79,7 @@ internal class BasicAuthenticatorTest : AccessTokenSpecification() {
+         val token = createToken("Alice Cullen", secret)
+ 
+         // when: authentication is requested with that secret
+-        val authenticationResult = BasicAuthenticator(accessTokenFacade).authenticate(
++        val authenticationResult = BasicAuthenticator(accessTokenFacade, basicSettings).authenticate(
+             Credentials(
+                 ip = "host",
+                 name = "Alice Cullen",
 diff --git a/reposilite-backend/src/test/kotlin/com/reposilite/auth/specification/AuthenticationSpecification.kt b/reposilite-backend/src/test/kotlin/com/reposilite/auth/specification/AuthenticationSpecification.kt
 index 76c600a12fef10918a0cf8c4e6ff854ff5d7656b..2085e107ebd37f4027e2959fe0aa30064a9459fe 100644
 --- a/reposilite-backend/src/test/kotlin/com/reposilite/auth/specification/AuthenticationSpecification.kt
